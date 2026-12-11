@@ -1,0 +1,34 @@
+batch_size: 4096
+clip_grad: true
+collate_fixed_length: -1
+device: cuda
+early_stopper_patience: 10
+epochs: 8000
+file_train_path: data/final/train_16_h_hat_True_quantized_min_dim_1_seed42_1M.pickle
+file_val_path: data/final/test_16_h_hat_True_quantized_min_dim_1_seed42_1M.pickle
+learning_rate: 5.0e-05
+model_config:
+  d_model: 256
+  depth: 6
+  input_dim: 24
+  n_heads: 8
+  use_film_conditioning: true
+model_dir: ckpt/16_DiT_full_subsequence_h_hat_1M_BS_4096_EPOCHS_8000_min_dim=1
+model_name: DiT
+name: 16_DiT_full_subsequence_h_hat_1M_BS_4096_EPOCHS_8000_min_dim=1
+noise_schedule: cosine
+noise_scheduler_steps: 500
+num_training_steps: 500
+project: BPP_final
+run_name: 16_DiT_full_subsequence_h_hat_1M_BS_4096_EPOCHS_8000_min_dim=1
+shuffle_dataset: true
+step_start_ema: 1
+steps_per_validation: 1000
+steps_till_checkpoint: 10000
+steps_till_summary: 30
+train_dataset_random_length: false
+update_ema_every: 20
+use_amp: true
+use_ema: false
+val_dataset_random_length: false
+weighted_probs: false
