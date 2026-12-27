@@ -39,6 +39,9 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   * `area.sum(dim=1)` on CUDA has a size-dependent summation order (block width from N and batch size); it is
     reproduced exactly (`torch_cuda_sum`) -- plain left-to-right sums differ by 1 ulp (seen once in 128 rows).
   The target is the torch *CUDA* result; torch on CPU sums in yet another order.
+- Constraint-aware variant (`immovable` mask + `discard` flag) is handled by the same kernel: immovable cuboids are
+  never dropped or removed and are excluded from the "unstable" set; `discard` is derived from the support of the
+  chosen round. Used by `finalize(..., immovable=...)` on the CA-P_C path (`ca_project` output).
 - T4: `finalize` 36 ms -> 1.2 ms (N=16), 90 ms -> 1.2 ms (N=32). Post-diffusion total (projection + stabilization +
   metrics + selection), B=16, N=32: ~229 ms -> 3.3 ms.
 

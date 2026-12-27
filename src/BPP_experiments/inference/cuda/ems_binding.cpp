@@ -5,7 +5,7 @@
 
 std::vector<torch::Tensor> ems_project_cuda(torch::Tensor cents, torch::Tensor dims);
 
-std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dims, torch::Tensor placed,
+std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dims, torch::Tensor placed, torch::Tensor immovable,
                                           int64_t iters, double xy_tol, double thr);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

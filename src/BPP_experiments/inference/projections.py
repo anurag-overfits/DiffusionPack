@@ -1559,22 +1559,29 @@ def _load_ems_cuda():
     return _EMS_CUDA_EXT
 
 
-def stabilize_cuda(centroids, dims, placed_mask, max_iters=5, support_threshold=0.6, xy_overlap_tolerance=0.05):
-    """GPU version of ``pipeline.stabilize`` (no immovable cuboids): returns (centroids, placed, support).
+def stabilize_cuda(centroids, dims, placed_mask, max_iters=5, support_threshold=0.6, xy_overlap_tolerance=0.05,
+                   immovable=None):
+    """GPU version of ``pipeline.stabilize``: returns (centroids, placed, support, discard).
 
     Equal to the torch implementation, including its batch-level stopping rule: the loop there ends only
     when no row of the batch is unstable, so every row is evaluated at that same round K.  The kernel
     records all rounds; K is picked here with tiny device ops (no host sync).
+    ``immovable`` (B, N) bool: constraint-aware variant - those cuboids are never moved or removed, and a
+    row whose immovable cuboid ends up below the support threshold is flagged in ``discard``.
     """
+    placed_mask = placed_mask.bool().contiguous()
+    imm = torch.zeros_like(placed_mask) if immovable is None else (immovable.bool() & placed_mask).contiguous()
     Cs, Ps, Ss, U = _load_ems_cuda().stabilize(
-        centroids.contiguous(), dims.contiguous(), placed_mask.bool().contiguous(),
+        centroids.contiguous(), dims.contiguous(), placed_mask, imm,
         int(max_iters), float(xy_overlap_tolerance), float(support_threshold)
     )
     any_unstable = U[:, :max_iters].any(dim=0)  # (iters,)
     stop = torch.cat([~any_unstable, torch.ones(1, dtype=torch.bool, device=U.device)])
     K = stop.to(torch.int8).argmax().view(1)  # first round with nothing unstable (or max_iters)
     pick = lambda x: torch.index_select(x, 1, K).squeeze(1)
-    return pick(Cs), pick(Ps), pick(Ss)
+    sup = pick(Ss)
+    discard = (imm & (sup < support_threshold)).any(dim=1)
+    return pick(Cs), pick(Ps), sup, discard
 
 
 class ProjectionsThroughEMSCuda:

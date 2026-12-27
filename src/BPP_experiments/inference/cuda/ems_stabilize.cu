@@ -4,6 +4,7 @@
 //   drop    : projections.resolve_support_and_project_vectorized   (Jacobi update from the old z's)
 //   support : metrics.calculate_support_area_metric(...)[1]        (percentage_support)
 //   loop    : pipeline.stabilize  (up to `iters` rounds of "remove < 60 % supported, drop again")
+// `immovable` (constraint-aware variant) cuboids are never dropped or removed; `discard` is derived on the host.
 //
 // pipeline.stabilize breaks out of its loop only when NO row of the whole batch is unstable, so a row
 // that is already stable still receives the extra drop passes of its neighbours.  To stay equal to it
@@ -64,7 +65,7 @@ __device__ float torch_cuda_sum(const float* a, int N, int P) {
 
 __global__ void __launch_bounds__(NMAX)
 stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims,
-                 const uint8_t* __restrict__ placed0, float* __restrict__ Cs,
+                 const uint8_t* __restrict__ placed0, const uint8_t* __restrict__ immovable, float* __restrict__ Cs,
                  uint8_t* __restrict__ Ps, float* __restrict__ Ss, uint8_t* __restrict__ U,
                  int N, int iters, float xy_tol, float thr, int P) {
     const int row = blockIdx.x;
@@ -73,6 +74,7 @@ stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims
 
     __shared__ float s_c[NMAX * 3], s_d[NMAX * 3];
     __shared__ uint8_t s_p[NMAX];
+    __shared__ uint8_t s_imm[NMAX];
     __shared__ float s_sup[NMAX];
 
     if (act) {
@@ -81,6 +83,7 @@ stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims
             s_d[i * 3 + a] = dims[((size_t)row * N + i) * 3 + a];
         }
         s_p[i] = placed0[(size_t)row * N + i];
+        s_imm[i] = immovable[(size_t)row * N + i] & s_p[i];  // torch: immovable & placed_mask (initial)
     }
     __syncthreads();
 
@@ -105,7 +108,7 @@ stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims
             new_z = best + s_d[i * 3 + 2] / 2.0f;
         }
         __syncthreads();  // everyone has read the old z's
-        if (act && s_p[i]) s_c[i * 3 + 2] = new_z;
+        if (act && s_p[i] && !s_imm[i]) s_c[i * 3 + 2] = new_z;  // immovable cuboids keep their pose
         __syncthreads();
     };
 
@@ -151,7 +154,7 @@ stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims
             Ss[base * N + i] = s_sup[i];
         }
         if (t == iters) break;
-        const bool u = act && s_p[i] && (s_sup[i] < thr);
+        const bool u = act && s_p[i] && !s_imm[i] && (s_sup[i] < thr);
         const int any = __syncthreads_or(u ? 1 : 0);
         if (i == 0) U[(size_t)row * (NSTATES - 1) + t] = any ? 1 : 0;
         if (u) s_p[i] = 0;
@@ -163,12 +166,14 @@ stabilize_kernel(const float* __restrict__ cents, const float* __restrict__ dims
 
 }  // namespace
 
-std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dims, torch::Tensor placed,
+std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dims, torch::Tensor placed, torch::Tensor immovable,
                                           int64_t iters, double xy_tol, double thr) {
-    TORCH_CHECK(cents.is_cuda() && dims.is_cuda() && placed.is_cuda(), "stabilize: CUDA tensors required");
+    TORCH_CHECK(cents.is_cuda() && dims.is_cuda() && placed.is_cuda() && immovable.is_cuda(), "stabilize: CUDA tensors required");
     TORCH_CHECK(cents.scalar_type() == torch::kFloat32 && dims.scalar_type() == torch::kFloat32,
                 "stabilize: float32 required");
-    TORCH_CHECK(placed.scalar_type() == torch::kBool, "stabilize: bool placed mask required");
+    TORCH_CHECK(placed.scalar_type() == torch::kBool && immovable.scalar_type() == torch::kBool,
+                "stabilize: bool placed / immovable masks required");
+    TORCH_CHECK(immovable.sizes() == placed.sizes(), "stabilize: immovable must match placed (R, N)");
     TORCH_CHECK(cents.dim() == 3 && cents.sizes() == dims.sizes() && cents.size(2) == 3,
                 "stabilize: expected (R, N, 3)");
     const int64_t R = cents.size(0);
@@ -185,6 +190,7 @@ std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dim
     cents = cents.contiguous();
     dims = dims.contiguous();
     placed = placed.contiguous();
+    immovable = immovable.contiguous();
     auto Cs = torch::zeros({R, NSTATES, N, 3}, cents.options());
     auto Ps = torch::zeros({R, NSTATES, N}, cents.options().dtype(torch::kBool));
     auto Ss = torch::zeros({R, NSTATES, N}, cents.options());
@@ -193,6 +199,7 @@ std::vector<torch::Tensor> stabilize_cuda(torch::Tensor cents, torch::Tensor dim
     auto stream = c10::cuda::getCurrentCUDAStream();
     stabilize_kernel<<<static_cast<unsigned>(R), NMAX, 0, stream.stream()>>>(
         cents.data_ptr<float>(), dims.data_ptr<float>(), reinterpret_cast<const uint8_t*>(placed.data_ptr<bool>()),
+        reinterpret_cast<const uint8_t*>(immovable.data_ptr<bool>()),
         Cs.data_ptr<float>(), reinterpret_cast<uint8_t*>(Ps.data_ptr<bool>()), Ss.data_ptr<float>(),
         reinterpret_cast<uint8_t*>(U.data_ptr<bool>()), N, static_cast<int>(iters), static_cast<float>(xy_tol),
         static_cast<float>(thr), static_cast<int>(bw));

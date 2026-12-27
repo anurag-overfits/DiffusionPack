@@ -61,3 +61,46 @@ def test_batch_coupling_is_reproduced():
     c, d, m = _inputs("rsd", 16, 96, 5, "projected")
     for lo, hi in [(0, 96), (0, 8), (40, 56)]:
         _assert_same(_stab(c[lo:hi], d[lo:hi], m[lo:hi], False), _stab(c[lo:hi], d[lo:hi], m[lo:hi], True), f"rows {lo}:{hi}")
+
+
+# --- constraint-aware variant: immovable cuboids + discard flag ---------------------------------------
+@pytest.mark.parametrize("how", ["projected", "random"])
+@pytest.mark.parametrize("kind", ["grid", "rsd", "overfull"])
+@pytest.mark.parametrize("n", [8, 16, 32])
+@pytest.mark.parametrize("frac", [0.1, 0.4, 1.0])
+def test_stabilize_exact_with_immovable(how, kind, n, frac):
+    c, d, m = _inputs(kind, n, 96, 900 + n, how)
+    g = torch.Generator(device="cuda").manual_seed(n)
+    imm = torch.rand((96, n), generator=g, device="cuda") < frac  # may include unplaced cuboids
+    ref = _stab(c, d, m, False, immovable=imm)
+    got = _stab(c, d, m, True, immovable=imm)
+    _assert_same(ref, got, f"imm/{how}/{kind}/N={n}/frac={frac}")
+    if frac == 1.0 and how == "random":  # unsupported immovable cuboids must trigger discard
+        assert ref[3].any(), "test input should exercise the discard flag"
+
+
+@pytest.mark.parametrize("rules", [
+    [{"type": "ground", "a": 3}],
+    [{"type": "on_top", "a": 3, "b": 8}],
+    [{"type": "ground", "a": 6}, {"type": "on_top", "a": 4, "b": 6}, {"type": "wall", "a": 13, "side": "left"}],
+    [{"type": "k_on_floor", "items": [1, 2, 7, 8], "k": 2}],
+])
+def test_stabilize_exact_on_constraint_aware_projection(rules):
+    """Real masks: the immovable set returned by ca_project (pinned cuboids + their dependencies)."""
+    from conftest import random_dims
+
+    from BPP_experiments.inference.ca_projection import ca_project
+    from BPP_experiments.preferences.rules import RuleSpec
+
+    n, B = 16, 24
+    dims = random_dims(n, 0).clamp(max=0.3)
+    dims[[2, 3, 4]] = 0.2
+    dims[[6, 8, 9]] = 0.3
+    cents = P.uniform_centroids(dims, B, "cpu", 0)
+    dims = dims[None].repeat(B, 1, 1)
+    spec = RuleSpec(rules)
+    cents = spec.build()(cents, dims)
+    c, m, sat, imm = ca_project(cents.cuda(), dims.cuda(), spec, require_support=True)
+    dc = dims.cuda()
+    assert imm.any()
+    _assert_same(_stab(c, dc, m, False, immovable=imm), _stab(c, dc, m, True, immovable=imm), "ca")

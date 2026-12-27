@@ -280,9 +280,10 @@ def stabilize(
     returns   : centroids, placed_mask, support (B,N), discard (B,)
     """
     placed_mask = placed_mask.clone().bool()
-    if immovable is None and max_iters <= 5 and _cuda_ems_usable(centroids, dims, env="BPP_STAB_CUDA"):
-        c, m, sup = stabilize_cuda(centroids, dims, placed_mask, max_iters, support_threshold, xy_overlap_tolerance)
-        return c, m, sup, torch.zeros(c.shape[0], dtype=torch.bool, device=c.device)
+    if max_iters <= 5 and _cuda_ems_usable(centroids, dims, env="BPP_STAB_CUDA"):
+        return stabilize_cuda(
+            centroids, dims, placed_mask, max_iters, support_threshold, xy_overlap_tolerance, immovable=immovable
+        )
     if immovable is None:
         immovable = torch.zeros_like(placed_mask)
     immovable = immovable & placed_mask
