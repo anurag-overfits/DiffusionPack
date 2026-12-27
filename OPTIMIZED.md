@@ -25,8 +25,7 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
 - Bit-exact vs `ProjectionsThroughEMS`: 0 mismatches in 30k random rows (grid/rsd/continuous/overfull).
   Distance uses explicit `fmaf` in torch's accumulation order (verified on x86); everything else
   `--fmad=false`.
-- T4, N=32, 16 candidates: 2.1 ms vs 139 ms (old vectorized GPU) vs 714 ms (CPU reference);
-  full tables in `docs/metrics/projection_t4.md`.
+- T4, N=32, 16 candidates: 2.1 ms vs 139 ms (old vectorized GPU) vs 714 ms (CPU reference).
 - `scripts/profile_pipeline.py`: post-diffusion stage timing. After the kernel, `finalize`
   (stabilization + metrics) dominates (~36 ms at N=16, ~90 ms at N=32, flat in B => launch-bound).
 
@@ -42,4 +41,14 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   The target is the torch *CUDA* result; torch on CPU sums in yet another order.
 - T4: `finalize` 36 ms -> 1.2 ms (N=16), 90 ms -> 1.2 ms (N=32). Post-diffusion total (projection + stabilization +
   metrics + selection), B=16, N=32: ~229 ms -> 3.3 ms.
-  Tables: `docs/metrics/stabilization_t4.md`.
+
+## TODO
+- [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
+      RSD instance (repro: `scripts/repro_vectorized_divergence.py`; N=16 -> 1/512 rows,
+      N=32 -> 3/512 rows) the repo's vectorized op (used by `pipeline.project(..., "EMS")` before the
+      kernel; `max_ems=None`) does not equal `ProjectionsThroughEMS`, while the CUDA kernel does.
+      Not yet root-caused (suspects: per-step `torch.unique` dedup, CPU tie-break fallback at
+      `projections.py` ~:1062, tolerance on near-ties). Matters for any published numbers that used it.
+- [ ] Hard-preference CA-P_C: profile the CPU path, then hybrid (constrained phase on CPU, free phase on GPU).
+- [ ] Shared-source C++/OpenMP CPU path for plain P_C (fallback / parity oracle).
+- [ ] End-to-end timing with real DiT weights (none in `checkpoints/`), and rerun `experiments/run_unconstrained.py`.
