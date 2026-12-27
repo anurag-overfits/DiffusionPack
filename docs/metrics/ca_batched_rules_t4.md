@@ -19,7 +19,7 @@ Programs: the 12 Claude-written ones in `scripts/claude_rules/` (not GPT-4o outp
    without `stop_before_free`) compares every field of every `CAResult` against the original path, exactly. All 25
    programs are classified idempotent and batchable, so both optimisations are active in those tests. Also a rule
    that needs two applications and a rule that couples batch rows are detected and handled. With the existing
-   hybrid parity tests: 181 CA tests pass on the T4 box; full suite 235 passed, 11 skipped (before the batching work).
+   hybrid parity tests: 181 CA tests pass on the T4 box; the full suite passes there: 337 passed, 11 skipped.
 
 ## Results
 **Command:** `python scripts/profile_llm_rules.py --n 16 32 --candidates 16 --codes-dir scripts/claude_rules`
