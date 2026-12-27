@@ -65,6 +65,7 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   The programs are **hand-written stand-ins** in the style of the GPT-4o prompt (vectorized torch, `index_dict`
   lookups, clamps), from minimal to loop-heavy - not real model output (none is cached; the API needs a key).
   Real programs can be profiled with `--codes-dir`.
+- Results and what they mean: `docs/metrics/ca_generated_rules_t4.md`.
 
 ## TODO
 - [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
@@ -73,6 +74,8 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
       kernel; `max_ems=None`) does not equal `ProjectionsThroughEMS`, while the CUDA kernel does.
       Not yet root-caused (suspects: per-step `torch.unique` dedup, CPU tie-break fallback at
       `projections.py` ~:1062, tolerance on near-ties). Matters for any published numbers that used it.
-- [ ] Hard-preference CA-P_C: profile the CPU path, then hybrid (constrained phase on CPU, free phase on GPU).
+- [ ] Hard-preference CA-P_C, remaining: the constrained phase (rule calls) is now the CPU floor. Profile with *real*
+      GPT-4o programs (needs cached responses or an API key), then consider cutting rule calls: batch them across
+      candidates (lockstep over the pinned cuboids), skip the second application of `f` for idempotent rules.
 - [ ] Shared-source C++/OpenMP CPU path for plain P_C (fallback / parity oracle).
 - [ ] End-to-end timing with real DiT weights (none in `checkpoints/`), and rerun `experiments/run_unconstrained.py`.
