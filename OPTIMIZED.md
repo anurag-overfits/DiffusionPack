@@ -27,6 +27,8 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   `--fmad=false`.
 - T4, N=32, 16 candidates: 2.1 ms vs 139 ms (old vectorized GPU) vs 714 ms (CPU reference);
   full tables in `docs/metrics/projection_t4.md`.
+- `scripts/profile_pipeline.py`: post-diffusion stage timing. After the kernel, `finalize`
+  (stabilization + metrics) dominates (~36 ms at N=16, ~90 ms at N=32, flat in B => launch-bound).
 
 ## Step 3 (done): CUDA stabilization
 - `cuda/ems_stabilize.cu`, `stabilize_cuda` in `projections.py`; `pipeline.stabilize` dispatches to it when no
@@ -38,3 +40,6 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   * `area.sum(dim=1)` on CUDA has a size-dependent summation order (block width from N and batch size); it is
     reproduced exactly (`torch_cuda_sum`) -- plain left-to-right sums differ by 1 ulp (seen once in 128 rows).
   The target is the torch *CUDA* result; torch on CPU sums in yet another order.
+- T4: `finalize` 36 ms -> 1.2 ms (N=16), 90 ms -> 1.2 ms (N=32). Post-diffusion total (projection + stabilization +
+  metrics + selection), B=16, N=32: ~229 ms -> 3.3 ms.
+  Tables: `docs/metrics/stabilization_t4.md`.
