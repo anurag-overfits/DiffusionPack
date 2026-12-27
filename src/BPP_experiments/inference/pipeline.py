@@ -27,6 +27,7 @@ from BPP_experiments.inference.projections import (
     ProjectionsThroughEMSCuda,
     ProjectionsThroughEMSVectorized,
     ProjectionsThroughPoints,
+    stabilize_cuda,
     resolve_support_and_project_vectorized,
 )
 
@@ -210,13 +211,13 @@ def diffusion_only_cleanup(centroids, dims, overlap_eps: float = 1e-3):
 _CUDA_EMS_OK = None  # None = not tried yet; False = unavailable (no nvcc / build failed / disabled)
 
 
-def _cuda_ems_usable(centroids, dims) -> bool:
+def _cuda_ems_usable(centroids, dims, env="BPP_EMS_CUDA") -> bool:
     """Use the CUDA EMS kernel for float32 CUDA input with N <= 64. Set BPP_EMS_CUDA=0 to disable.
     The extension is JIT-built on first use; if that fails we warn once and use the vectorized op."""
     global _CUDA_EMS_OK
     import os
 
-    if _CUDA_EMS_OK is False or os.environ.get("BPP_EMS_CUDA", "1") == "0":
+    if _CUDA_EMS_OK is False or os.environ.get(env, "1") == "0":
         return False
     if not (centroids.is_cuda and centroids.dtype == torch.float32 == dims.dtype and centroids.shape[1] <= 64):
         return False
@@ -279,6 +280,9 @@ def stabilize(
     returns   : centroids, placed_mask, support (B,N), discard (B,)
     """
     placed_mask = placed_mask.clone().bool()
+    if immovable is None and max_iters <= 5 and _cuda_ems_usable(centroids, dims, env="BPP_STAB_CUDA"):
+        c, m, sup = stabilize_cuda(centroids, dims, placed_mask, max_iters, support_threshold, xy_overlap_tolerance)
+        return c, m, sup, torch.zeros(c.shape[0], dtype=torch.bool, device=c.device)
     if immovable is None:
         immovable = torch.zeros_like(placed_mask)
     immovable = immovable & placed_mask

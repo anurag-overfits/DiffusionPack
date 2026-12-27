@@ -25,3 +25,14 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
 - Bit-exact vs `ProjectionsThroughEMS`: 0 mismatches in 30k random rows (grid/rsd/continuous/overfull).
   Distance uses explicit `fmaf` in torch's accumulation order (verified on x86); everything else
   `--fmad=false`.
+
+## Step 3 (done): CUDA stabilization
+- `cuda/ems_stabilize.cu`, `stabilize_cuda` in `projections.py`; `pipeline.stabilize` dispatches to it when no
+  `immovable` mask is given (disable with `BPP_STAB_CUDA=0`; falls back to torch for `max_iters > 5`, N > 64, non-fp32).
+- Equal to the torch implementation (`torch.equal` on centroids, placed, support): 360 batches over
+  grid/rsd/continuous/overfull x N in 8..64 x batch sizes 1..512, 0 mismatches. Two details were needed:
+  * the torch loop stops only when NO row in the batch is unstable, so already-stable rows still get extra
+    drop passes -> the kernel records every round per row and the stop round is chosen on-device;
+  * `area.sum(dim=1)` on CUDA has a size-dependent summation order (block width from N and batch size); it is
+    reproduced exactly (`torch_cuda_sum`) -- plain left-to-right sums differ by 1 ulp (seen once in 128 rows).
+  The target is the torch *CUDA* result; torch on CPU sums in yet another order.
