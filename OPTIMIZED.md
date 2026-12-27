@@ -59,6 +59,13 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   satisfied, immovable) + a randomized sweep.
 - Timings and the sweep result: `docs/metrics/ca_projection_t4.md`.
 
+## Step 5 (done): profile the constrained phase with generated-style rules
+- `scripts/profile_llm_rules.py`: per program, how many candidates reach the free phase, rule calls and cost per
+  call, the share of the CPU constrained phase spent inside the rule, and CA-P_C before (CPU only) / after (hybrid).
+  The programs are **hand-written stand-ins** in the style of the GPT-4o prompt (vectorized torch, `index_dict`
+  lookups, clamps), from minimal to loop-heavy - not real model output (none is cached; the API needs a key).
+  Real programs can be profiled with `--codes-dir`.
+
 ## TODO
 - [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
       RSD instance (repro: `scripts/repro_vectorized_divergence.py`; N=16 -> 1/512 rows,
