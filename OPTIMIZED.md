@@ -73,12 +73,15 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   `docs/metrics/ca_claude_rules_t4.md`. They are a realistic proxy, not a measurement of GPT-4o's output.
 
 ## TODO
-- [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
-      RSD instance (repro: `scripts/repro_vectorized_divergence.py`; N=16 -> 1/512 rows,
-      N=32 -> 3/512 rows) the repo's vectorized op (used by `pipeline.project(..., "EMS")` before the
-      kernel; `max_ems=None`) does not equal `ProjectionsThroughEMS`, while the CUDA kernel does.
-      Not yet root-caused (suspects: per-step `torch.unique` dedup, CPU tie-break fallback at
-      `projections.py` ~:1062, tolerance on near-ties). Matters for any published numbers that used it.
+- [x] **`ProjectionsThroughEMSVectorized` vs reference divergence: fixed.** Cause: its EMS dedup (`torch.unique`),
+      two ways. (1) The dedup key was rounded to 1e-6, so it merged free spaces that are close but not equal
+      (N=16 row 146, N=32 rows 271 and 482). (2) The reference never dedups and splits only the chosen EMS, so an
+      exact twin of the chosen EMS stays whole there; dropping it removes candidates from the next step on
+      (N=32 row 176, step 15). Fix: dedup is now opt-in (`dedup=False` by default); dead-slot compaction stays and
+      is exact. Now 0/512 rows differ at N=16 and N=32 on CPU and on the T4, and it is slightly faster
+      (B=16: 59 vs 65 ms at N=16, 136 vs 142 ms at N=32). Regression tests: `tests/test_projection.py`.
+      Impact: any number produced with the vectorized op before this fix (`max_ems=None`, i.e. the old default
+      `pipeline.project` EMS path on GPU) could differ from the reference on about 0.2-0.6% of rows.
 - [ ] Hard-preference CA-P_C, remaining: the constrained phase (rule calls) is now the CPU floor. Re-profile with real
       GPT-4o programs when cached responses or an API key are available (Claude-written ones are done), then consider cutting rule calls: batch them across
       candidates (lockstep over the pinned cuboids), skip the second application of `f` for idempotent rules.

@@ -3,7 +3,8 @@ Repro for the TODO in OPTIMIZED.md: ``ProjectionsThroughEMSVectorized`` (what ``
 CUDA kernel) does not always equal the reference ``ProjectionsThroughEMS``; the CUDA kernel does.
 
   python scripts/repro_vectorized_divergence.py          # needs a CUDA device
-Observed on a T4 (torch 2.5.1): N=16 -> 1/512 rows differ, N=32 -> 3/512 rows differ.
+Before the fix (EMS dedup on): N=16 -> 1/512 rows differ, N=32 -> 3/512 rows differ (T4, torch 2.5.1; also on CPU).
+After the fix (dedup off by default): 0/512 at both sizes. See OPTIMIZED.md.
 """
 import os
 import sys

@@ -70,3 +70,37 @@ def test_selection_is_per_metric_and_respects_eligibility():
     best = P.select_best(fin)
     assert (best["ur"], best["pd"], best["acp"]) == (pytest.approx(0.9), pytest.approx(0.6), 5)
     assert P.select_best(fin, eligible=torch.tensor([False, False, True]))["n_eligible"] == 0
+
+
+# Rows of the scripts/repro_vectorized_divergence.py batch (RSD instance, 512 candidates) on which the vectorized op
+# used to differ from the reference because of its EMS dedup: N=16 row 146; N=32 rows 176, 271, 482.
+_DEDUP_ROWS = [(16, [146]), (32, [176, 271, 482])]
+
+
+def _repro_rows(n, rows):
+    import sys, os
+    sys.path.insert(0, os.path.dirname(__file__))
+    from parity import make_batch
+
+    _, d1 = make_batch("rsd", n, 1, seed=n)
+    dims = d1.expand(512, -1, -1).contiguous()
+    cents = torch.rand((512, n, 3), generator=torch.Generator().manual_seed(1))
+    return cents[rows].contiguous(), dims[rows].contiguous()
+
+
+@pytest.mark.parametrize("n,rows", _DEDUP_ROWS)
+def test_ems_vectorized_equals_reference_exactly(n, rows):
+    cents, dims = _repro_rows(n, rows)
+    ref_c, ref_m = ProjectionsThroughEMS().project_cuboids_2(cents.clone(), dims.clone(), {})
+    vec_c, vec_m = ProjectionsThroughEMSVectorized().project_cuboids_2(cents.clone(), dims.clone(), {})
+    assert torch.equal(ref_m, vec_m)
+    assert torch.equal(ref_c, vec_c)
+
+
+@pytest.mark.parametrize("n,rows", _DEDUP_ROWS)
+def test_ems_dedup_is_not_exact(n, rows):
+    """Documents why dedup is off by default: merging EMS changes results on exactly these rows."""
+    cents, dims = _repro_rows(n, rows)
+    ref_c, ref_m = ProjectionsThroughEMS().project_cuboids_2(cents.clone(), dims.clone(), {})
+    vec_c, vec_m = ProjectionsThroughEMSVectorized(dedup=True).project_cuboids_2(cents.clone(), dims.clone(), {})
+    assert not (torch.equal(ref_m, vec_m) and torch.equal(ref_c, vec_c))

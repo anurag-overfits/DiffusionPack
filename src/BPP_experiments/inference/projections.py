@@ -848,7 +848,8 @@ class ProjectionsThroughEMSVectorized:
            is closest to the predicted (diffusion) centroid -- one flattened
            ``argmin`` over (N*E*8), no Python ``.item()`` sync
         4. scatter the placement and split the chosen EMS into <= 6 children
-        5. dedup byte-identical EMS (``torch.unique``) and compact the buffer
+        5. drop dead EMS slots and compact the buffer (keeping creation order). Duplicate
+           EMS are kept: the reference keeps them too (see ``dedup``).
 
     The greedy order and feasibility tests are identical to
     ``ProjectionsThroughEMS``, so for continuous inputs (unique argmin) the
@@ -862,6 +863,13 @@ class ProjectionsThroughEMSVectorized:
             pruning the smallest-volume regions (lossy; only needed if the live
             count itself becomes very large).
         eps: overlap tolerance, matching ``ProjectionsThroughEMS`` (1e-3).
+        dedup: merge duplicate EMS (default ``False``). NOT exact: it was on before and made
+            ~1 in 512 rows differ from the reference (N=16: 1, N=32: 3 on the repro batch), for two reasons.
+            (1) The merge key is rounded to 1e-6, so it merged free spaces that are close but not equal; their
+            bounds differ, so candidates and splits differ. (2) The reference never dedups and splits only the
+            *chosen* EMS, so an exact twin of the chosen EMS stays whole there; dropping it up front removes
+            candidates the reference still has, from the next step on. Only enable it when approximate results
+            are acceptable and E is the bottleneck.
     """
 
     # 8 corner anchors: per axis, False -> EMS low corner, True -> EMS high
@@ -871,16 +879,19 @@ class ProjectionsThroughEMSVectorized:
         dtype=torch.bool,
     )  # (8, 3)
 
-    def __init__(self, max_ems: int = None, eps: float = 1e-3):
+    def __init__(self, max_ems: int = None, eps: float = 1e-3, dedup: bool = False):
         self.max_ems = max_ems
         self.eps = eps
+        self.dedup = dedup
 
     def satisfy_inpainting_constraints(self, constraint, centroid_candidate):
         return True
 
     def _dedup_and_compact_ems(self, ems_min, ems_max, ems_valid):
         """
-        Collapse byte-identical (duplicate) EMS regions *per batch* with
+        Compact the padded EMS buffer (dead slots dropped, creation order kept). Only when ``self.dedup`` is set:
+        also collapse (near-)identical EMS regions, which is NOT exact (see the class docstring). In that mode,
+        collapse byte-identical (duplicate) EMS regions *per batch* with
         ``torch.unique``, then compact the padded ``(B, E, 3)`` buffers down to
         the tightest width that still holds every unique, live region (or
         ``max_ems`` of them when pruning is on).
@@ -918,7 +929,9 @@ class ProjectionsThroughEMSVectorized:
         BIG = B * E + 1
         keep = torch.zeros(B * E, dtype=torch.bool, device=device)
         live_pos = flat_valid.nonzero(as_tuple=True)[0]              # ascending orig indices
-        if live_pos.numel() > 0:
+        if not self.dedup:
+            keep[live_pos] = True                                    # exact: keep every live slot, merge nothing
+        elif live_pos.numel() > 0:
             # Group identical (batch, box) rows among the live slots only.
             _, inv = torch.unique(aug[live_pos], dim=0, return_inverse=True)  # (L,)
             L = live_pos.numel()
