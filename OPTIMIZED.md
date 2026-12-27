@@ -46,6 +46,18 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
 - T4: `finalize` 36 ms -> 1.2 ms (N=16), 90 ms -> 1.2 ms (N=32). Post-diffusion total (projection + stabilization +
   metrics + selection), B=16, N=32: ~229 ms -> 3.3 ms.
 
+## Step 4 (done): hybrid constraint-aware projection (CA-P_C)
+- `ca_project_single(..., stop_before_free=True)` runs only the constrained phase (the part that calls the rule `f`,
+  so it stays on the CPU, optionally in the process pool) and returns the state where the plain greedy loop would
+  take over: placed boxes + free-space list in order (`CAResult.pending/ems_min/ems_max`). Once every constrained
+  cuboid is placed the loop can only run `best_free`, so the split point is exact.
+- `cuda/ca_free.cu` (`ca_free_cuda`): float64 kernel for that remaining free phase, one block per candidate, same
+  arithmetic as the numpy code (box re-derived from the centre, `sqrt((x*x+y*y)+z*z)` without fma, strict-`<` ties
+  = lowest flat index). `ca_project` uses it for CUDA inputs (`BPP_CA_CUDA=0` disables); candidates whose free-space
+  list exceeds 256 or overflows are redone on the CPU. `satisfied` is checked with one batched call of `f`.
+- Equal to the pure-CPU `ca_project`: `tests/test_ca_hybrid_parity.py` (`torch.equal` on centroids, placed,
+  satisfied, immovable) + a randomized sweep.
+
 ## TODO
 - [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
       RSD instance (repro: `scripts/repro_vectorized_divergence.py`; N=16 -> 1/512 rows,

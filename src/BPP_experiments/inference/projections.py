@@ -1551,7 +1551,7 @@ def _load_ems_cuda():
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
         _EMS_CUDA_EXT = load(
             name="bpp_ems_cuda",
-            sources=[os.path.join(src, f) for f in ("ems_binding.cpp", "ems_project.cu", "ems_stabilize.cu")],
+            sources=[os.path.join(src, f) for f in ("ems_binding.cpp", "ems_project.cu", "ems_stabilize.cu", "ca_free.cu")],
             extra_cuda_cflags=["-O3", "--fmad=false"],
             extra_cflags=["-O3"],
             verbose=False,
@@ -1582,6 +1582,11 @@ def stabilize_cuda(centroids, dims, placed_mask, max_iters=5, support_threshold=
     sup = pick(Ss)
     discard = (imm & (sup < support_threshold)).any(dim=1)
     return pick(Cs), pick(Ps), sup, discard
+
+
+def ca_free_cuda(cents, dims, fixed, placed, ems_min, ems_max, ems_n):
+    """Free phase of constraint-aware P_C on the GPU (float64 tensors, see cuda/ca_free.cu)."""
+    return _load_ems_cuda().ca_free(cents, dims, fixed, placed, ems_min, ems_max, ems_n)
 
 
 class ProjectionsThroughEMSCuda:

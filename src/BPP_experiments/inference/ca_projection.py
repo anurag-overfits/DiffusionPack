@@ -130,6 +130,11 @@ class CAResult:
     infeasible: np.ndarray  # (N,) bool - constrained cuboids that could not be placed
     satisfied: bool  # every constrained cuboid placed and the layout is a fixed point of f
     order: list = field(default_factory=list)
+    # set only by ca_project_single(stop_before_free=True): the constrained phase is done and the remaining
+    # (free) cuboids still have to be placed by the plain greedy loop, starting from these free spaces
+    pending: bool = False
+    ems_min: Optional[np.ndarray] = None  # (E,3) free spaces in list order
+    ems_max: Optional[np.ndarray] = None
 
 
 def ca_project_single(
@@ -139,8 +144,13 @@ def ca_project_single(
     info: RuleAnalysis,
     require_support: bool = False,
     support_threshold: float = 0.6,
+    stop_before_free: bool = False,
 ) -> CAResult:
-    """Algorithm 1 for one candidate layout. C,D: (N,3) predicted centroids / dimensions."""
+    """Algorithm 1 for one candidate layout. C,D: (N,3) predicted centroids / dimensions.
+
+    stop_before_free: return as soon as every constrained cuboid is placed (the loop would now only run the plain
+    greedy ``best_free`` steps), with ``pending=True`` and the free-space list, so that phase can run elsewhere
+    (``ca_free_cuda``). Not reached (``pending=False``) if the constrained phase fails or everything is placed."""
     C = np.asarray(C, dtype=np.float64)
     D = np.asarray(D, dtype=np.float64)
     N = C.shape[0]
@@ -232,6 +242,13 @@ def ca_project_single(
             # dependency cycle among the remaining constrained cuboids: ignore Dep for them
             cons = [int(j) for j in U if P[j]]
         if not cons:
+            if stop_before_free:
+                zeros3 = np.zeros((0, 3))
+                return CAResult(
+                    fixed, placed, infeasible, False, order, pending=True,
+                    ems_min=np.stack(ems_min) if ems_min else zeros3,
+                    ems_max=np.stack(ems_max) if ems_max else zeros3,
+                )
             d, j, p, e = best_free(ready)
             if j is None:
                 break  # no feasible projection for the remaining (free) cuboids
@@ -315,6 +332,24 @@ def ca_project_single(
 # --------------------------------------------------------------------------- #
 # batch front-end
 # --------------------------------------------------------------------------- #
+def _gpu_free_phase(device) -> bool:
+    """Run the free phase on the GPU when the candidates live on a CUDA device (BPP_CA_CUDA=0 disables)."""
+    import os
+
+    if os.environ.get("BPP_CA_CUDA", "1") == "0" or device.type != "cuda":
+        return False
+    try:
+        from BPP_experiments.inference.projections import _load_ems_cuda
+
+        _load_ems_cuda()
+        return True
+    except Exception as e:  # no nvcc / build failure
+        import warnings
+
+        warnings.warn(f"CUDA CA-P_C free phase unavailable, using the CPU path: {e}")
+        return False
+
+
 def _worker(args):
     spec, C, D, info, require_support = args
     torch.set_num_threads(1)
@@ -325,6 +360,67 @@ def _worker(args):
         np.stack([r.placed for r in res]),
         np.array([r.satisfied for r in res]),
     )
+
+
+def _worker_phase1(args):
+    """Constrained phase only (calls the rule): returns one CAResult per candidate (pending=True -> free phase left)."""
+    spec, C, D, info, require_support = args
+    torch.set_num_threads(1)
+    f = spec.build() if spec is not None else None
+    return [ca_project_single(c, D, f, info, require_support, stop_before_free=True) for c in C]
+
+
+def _free_phase_gpu(results, C, D, f, info, device):
+    """Finish the candidates whose constrained phase is done by running the free phase in one GPU launch.
+
+    results : list of CAResult from ``ca_project_single(stop_before_free=True)`` (one per candidate)
+    returns fixed (B,N,3) float64, placed (B,N), satisfied (B,) - same values ca_project_single would return.
+    """
+    from BPP_experiments.inference.projections import ca_free_cuda
+
+    B, N, _ = C.shape
+    fixed = np.stack([r.centroids for r in results])
+    placed = np.stack([r.placed for r in results])
+    sat = np.zeros(B, bool)
+    pend = [i for i, r in enumerate(results) if r.pending and len(r.ems_min) <= 256]
+    redo = [i for i, r in enumerate(results) if r.pending and len(r.ems_min) > 256]
+
+    if pend:
+        E = max(1, max(len(results[i].ems_min) for i in pend))
+        emn = np.zeros((len(pend), E, 3))
+        emx = np.zeros((len(pend), E, 3))
+        en = np.zeros(len(pend), np.int32)
+        for row, i in enumerate(pend):
+            n = len(results[i].ems_min)
+            emn[row, :n], emx[row, :n], en[row] = results[i].ems_min, results[i].ems_max, n
+        t = lambda a, **kw: torch.as_tensor(a, device=device, **kw)
+        Dd = np.broadcast_to(D, (len(pend), N, 3))
+        fx, pl, ov = ca_free_cuda(
+            t(C[pend]), t(np.ascontiguousarray(Dd)), t(fixed[pend]), t(placed[pend]),
+            t(emn), t(emx), t(en),
+        )
+        fx, pl, ov = fx.cpu().numpy(), pl.cpu().numpy(), ov.cpu().numpy()
+        for row, i in enumerate(pend):
+            if ov[row]:
+                redo.append(i)
+            else:
+                fixed[i], placed[i] = fx[row], pl[row]
+        ok_idx = [i for row, i in enumerate(pend) if not ov[row]]
+        # satisfied: every constrained cuboid is placed (we are past the constrained phase) and the layout is a
+        # fixed point of f - one batched call instead of one per candidate
+        P = info.constrained
+        sat[ok_idx] = True
+        if ok_idx and f is not None and P.any():
+            L = np.where(placed[ok_idx][..., None], fixed[ok_idx], C[ok_idx])
+            out = _call(f, L, D)
+            sat[ok_idx] = (np.abs(out - L)[:, P] <= PIN_TOL).all(axis=(1, 2))
+    for i in redo:  # free-space list too long for the kernel: run the whole candidate on the CPU
+        r = ca_project_single(C[i], D, f, info)
+        fixed[i], placed[i], sat[i] = r.centroids, r.placed, r.satisfied
+    for i, r in enumerate(results):  # constrained phase failed / nothing left to do: already final
+        if not r.pending:
+            sat[i] = r.satisfied
+    return fixed, placed, sat
 
 
 def ca_project(centroids, dims, spec, pool=None, require_support: bool = False, n_tasks: int = 32):
@@ -351,6 +447,20 @@ def ca_project(centroids, dims, spec, pool=None, require_support: bool = False, 
         c, m = project(centroids, dims, "EMS")
         return c, m, torch.ones(B, dtype=torch.bool, device=device), torch.zeros_like(m)
     C = centroids.detach().cpu().numpy().astype(np.float64)
+    if _gpu_free_phase(device):
+        # hybrid: constrained phase on the CPU (calls the rule), free phase on the GPU in a single launch
+        if pool is None:
+            results = _worker_phase1((spec, C, D, info, require_support))
+        else:
+            chunks = np.array_split(np.arange(B), min(n_tasks, B))
+            results = [r for part in pool.map(_worker_phase1, [(spec, C[i], D, info, require_support) for i in chunks])
+                       for r in part]
+        fixed, placed, sat = _free_phase_gpu(results, C, D, f, info, device)
+        cen = torch.as_tensor(fixed, dtype=torch.float32, device=device)
+        plc = torch.as_tensor(placed, device=device)
+        sat = torch.as_tensor(sat, device=device)
+        immovable = torch.as_tensor(info.constrained, device=device)[None].expand(B, N) & plc
+        return cen, plc, sat, immovable
     if pool is None:
         outs = [_worker((spec, C, D, info, require_support))]
     else:
