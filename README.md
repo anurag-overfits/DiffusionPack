@@ -162,6 +162,56 @@ python scripts/app.py
 
 Visualizes packings, runs inference interactively and loads datasets and checkpoints.
 
+## GPU-accelerated projection and stabilization
+
+The two stages that make a diffusion sample physically feasible, the projection P_C and the stabilization, now run
+as CUDA kernels. They are **bit-exact** with the Python reference (`torch.equal` on centroids and masks), not an
+approximation. Without a CUDA device or toolchain the original algorithms run (the constraint-aware path also batches
+its rule calls on the CPU; its results are unchanged).
+Everything below was measured on one Tesla T4 (AWS `g4dn.xlarge`, 4 vCPU, CUDA 12.6, torch 2.5.1); the per-run
+tables are in [`docs/metrics/`](docs/metrics) and the development log is in [`OPTIMIZED.md`](OPTIMIZED.md).
+
+| Stage | What was slow | What changed | Measured (T4) |
+|---|---|---|---|
+| **Projection P_C** (`pipeline.project`, EMS) | A greedy loop of N sequential steps. The reference runs per row on the CPU; the existing GPU path launches dozens of tiny kernels and syncs the host every step, so it cannot fill the GPU at 16-32 candidates. | One CUDA block per candidate row runs the whole loop on the device (free spaces and boxes in shared memory, no host sync). Ties and float arithmetic follow the reference exactly (`--fmad=false`, same list order, same `norm`). Many instances and rules go in one launch. | N=32, 16 rows: CPU reference 714 ms, existing GPU path 152 ms, kernel **2.7 ms**. N=32, 512 rows: 23.2 s / 1016 ms / **6.5 ms**. N=16, 16 rows: 238 / 68 / **0.7 ms**. |
+| **Stabilization** (`pipeline.stabilize`, `finalize`) | Support metric looped over N in Python: 36-92 ms regardless of batch size (launch-bound). | One block per row; reproduces torch's CUDA `sum` order so the support values are identical. Also handles the immovable mask and discard flag of the constraint-aware variant. | `finalize` 36 ms to **1.2 ms** (N=16), 92 ms to **1.2 ms** (N=32); with immovable boxes 29-73x. |
+| **Both together** (everything after the last denoising step) | | | N=32, 16 rows: 229 ms to **3.3 ms**. N=16: 102 ms to **2.0 ms**. N=32, 512 rows: 1329 ms to **6.8 ms**. |
+| **Constraint-aware projection CA-P_C** (hard preferences) | Runs on the CPU, one candidate at a time; every candidate runs the greedy loop and calls the LLM-written rule many times. | Hybrid: the constrained phase (calls the rule, which is arbitrary Python) stays on the CPU, the free phase (the plain greedy loop) is a float64 CUDA kernel. The rule calls of all candidates are batched into one call, and the second application of an idempotent rule is skipped (both checked by probing the rule, falling back to the old path if the check fails). | Typed rules, N=16-32, 16-32 candidates: ground **16-87x**, mixed 3-15x, k-on-floor 2-4x. 12 rule programs written by Claude from `PROJECT_PROMPT`: **3-84x** (rule-call batching alone: 1.0-3.8x). |
+
+Also fixed: `ProjectionsThroughEMSVectorized` (the old GPU path) differed from the reference on about 1 in 512 rows
+(its free-space dedup was not exact). It is now exact (`dedup=False` by default) and a little faster. Numbers produced
+with it before this change could differ from the reference on 0.2-0.6% of rows.
+
+**How it is wired.** `pipeline.project` and `pipeline.stabilize` use the kernels automatically for float32 CUDA tensors
+with N <= 64; `ca_project` uses the hybrid path on CUDA tensors. They are JIT-built on first use (`nvcc` and `ninja`
+needed). Switches: `BPP_EMS_CUDA=0`, `BPP_STAB_CUDA=0`, `BPP_CA_CUDA=0`, `BPP_CA_BATCH=0`, `BPP_CA_IDEMPOTENT=0`.
+Rows that overflow the kernel's limits (more than 256 free spaces) are redone with the vectorized op.
+
+**Correctness checks.** `tests/test_ems_parity.py`, `test_stabilize_parity.py`, `test_ca_hybrid_parity.py`,
+`test_ca_batching.py` compare each kernel with the reference on grid-aligned (forced ties), random, continuous and
+overfull layouts and skip without a GPU. Randomized sweeps: 30,000 projection rows, 360 stabilization batches and 192
+constraint-aware cases, all with 0 mismatches. Reproduce the timings with `scripts/bench_projection.py`,
+`scripts/profile_pipeline.py`, `scripts/bench_ca_projection.py` and `scripts/profile_llm_rules.py`;
+`scripts/visualize_projection.py` draws the step-by-step packing (`docs/viz/`).
+
+### What is still slow
+
+- **The denoiser.** The 250-step DiT sampling is about 5 s of the 6.2 s per instance in the paper's Table I, so these
+  stages were at most about 1.2 s of it. Even at zero cost they cap the end-to-end gain near 1.2x. The denoiser is
+  untouched and **was not timed here: there are no trained weights in this repo**, so no end-to-end number is
+  claimed and `experiments/run_unconstrained.py` was not rerun with the kernels.
+- **The constrained phase of CA-P_C is on the CPU.** It calls the user's rule as Python and does its own NumPy
+  geometry. After batching the rule calls, what remains is that geometry: for rules that pin several mutually dependent
+  boxes (k-on-floor, clearance) at N=32 it is 0.3-0.8 s for 16 candidates, and batching gained only 1.2-1.3x there.
+  Moving that geometry into a kernel is the next step.
+- **Hard preferences with unusual rules.** The rule is probed, not proven, to be batchable and idempotent; a rule that
+  fails the probe takes the slower path.
+- **Kernel limits.** N <= 64 cuboids and 256 free spaces per row (larger inputs fall back), float32 for the plain
+  kernels (the constraint-aware free phase is float64).
+- **One GPU and one host.** All numbers are a T4 with 4 vCPUs; CPU baselines would be faster on a bigger host,
+  so the ratios against the CPU reference are smaller there. The rule programs are written by Claude, not GPT-4o, so
+  they approximate, and do not measure, what GPT-4o generates.
+
 ## Tests
 
 ```bash
