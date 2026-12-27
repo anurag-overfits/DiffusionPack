@@ -25,6 +25,8 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
 - Bit-exact vs `ProjectionsThroughEMS`: 0 mismatches in 30k random rows (grid/rsd/continuous/overfull).
   Distance uses explicit `fmaf` in torch's accumulation order (verified on x86); everything else
   `--fmad=false`.
+- T4, N=32, 16 candidates: 2.1 ms vs 139 ms (old vectorized GPU) vs 714 ms (CPU reference);
+  full tables in `docs/metrics/projection_t4.md`.
 
 ## Step 3 (done): CUDA stabilization
 - `cuda/ems_stabilize.cu`, `stabilize_cuda` in `projections.py`; `pipeline.stabilize` dispatches to it when no
