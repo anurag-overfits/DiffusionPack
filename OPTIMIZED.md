@@ -57,6 +57,7 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   list exceeds 256 or overflows are redone on the CPU. `satisfied` is checked with one batched call of `f`.
 - Equal to the pure-CPU `ca_project`: `tests/test_ca_hybrid_parity.py` (`torch.equal` on centroids, placed,
   satisfied, immovable) + a randomized sweep.
+- Timings and the sweep result: `docs/metrics/ca_projection_t4.md`.
 
 ## TODO
 - [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
