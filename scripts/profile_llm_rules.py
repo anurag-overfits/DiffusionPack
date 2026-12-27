@@ -1,10 +1,10 @@
 """
 Where does the constraint-aware path spend its time when the hard preference is a *generated program*?
 
-The programs below are HAND-WRITTEN stand-ins in the style the GPT-4o prompt asks for (vectorized torch,
-`index_dict` lookups, clamps, no Python `if` on tensors), from minimal to loop-heavy; they are not real model output
-(none is cached in the repo and calling the API needs a key). Swap in real programs with --codes-dir
-(one .py file per program defining `project_centroids(centroids, dimensions, index_dict)`).
+Without --codes-dir it uses HAND-WRITTEN stand-ins (vectorized torch, `index_dict` lookups, clamps, no Python `if` on
+tensors; minimal to loop-heavy). With --codes-dir it loads one .py file per program defining
+`project_centroids(centroids, dimensions, index_dict)`. scripts/claude_rules/ holds programs that Claude wrote from the
+repo's PROJECT_PROMPT for natural-language commands (not GPT-4o output: no API key was available).
 
 Reports, per program: rule-analysis cost, rule calls per candidate, how much of the constrained phase (the part that
 stays on the CPU) is spent inside the rule, and the end-to-end CA-P_C time before (CPU only) / after (hybrid).
@@ -143,7 +143,7 @@ def main():
     a = ap.parse_args()
     torch.set_num_threads(1)
     use_cuda = torch.cuda.is_available()
-    print("(hand-written stand-ins for generated programs; times in ms; 1 CPU worker)")
+    print(("(programs from %s" % a.codes_dir if a.codes_dir else "(hand-written stand-ins") + "; times in ms; 1 CPU worker)")
     print(f"{'program':32s} {'N':>3} {'cons':>4} {'->free':>6} | {'analyze':>7} {'f calls':>7} {'f ms/call':>9} | "
           f"{'phase1/cand':>11} {'in rule':>7} | {'full CPU/cand':>13} | {'hybrid B total':>14} {'CPU-only B total':>16} {'speedup':>7}")
     print("-" * 158)
