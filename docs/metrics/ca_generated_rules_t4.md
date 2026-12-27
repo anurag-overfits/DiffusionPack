@@ -10,8 +10,8 @@ loop as a worst-case style). They show how the cost splits, not how real model o
 
 **Command:** `python scripts/profile_llm_rules.py` (N = 16, 32; 16 candidates of one instance, inpainted with the rule
 first; 1 CPU worker; `require_support=True`). Times in ms. Columns: `cons` = constrained cuboids found by
-`analyze_rule`; `->free` = share of candidates that get past the constrained phase (the others fail there and finish on
-the CPU); `analyze` = rule probing, once per instance; `f calls` and `f ms/call` = rule evaluations per candidate and
+`analyze_rule`; `->free` = share of candidates that get past the constrained phase (the others fail there: the loop stops, the
+rest stays unplaced and `satisfied=False`; they never reach the GPU); `analyze` = rule probing, once per instance; `f calls` and `f ms/call` = rule evaluations per candidate and
 cost of one; `phase1/cand` = constrained phase per candidate (CPU); `in rule` = share of that spent inside the rule;
 `full CPU/cand` = the whole candidate on the CPU (before); `hybrid B total` = `ca_project` for the 16 candidates with the
 GPU free phase (after); `CPU-only B total` = full CPU per candidate x 16 (before).

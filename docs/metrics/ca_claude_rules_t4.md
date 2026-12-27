@@ -49,8 +49,9 @@ Columns are as in `ca_generated_rules_t4.md`.
   calls per candidate (phase 1 = 12.5 / 63 ms) and `10 clear of` ~18–23. They are 2.3–5.5x, and phase 1 is the floor:
   at N=32, `08` spends 63 ms/candidate x 16 = ~1 s on the CPU out of 1.04 s. Batching rule calls across candidates
   (TODO) targets exactly these.
-- **Candidates that fail the constrained phase** (`->free` < 100%: `08` N=32 75%, `10` 81% / 88%) finish on the CPU
-  as before; they are counted in the hybrid total.
+- **Candidates that fail the constrained phase** (`->free` < 100%: `08` N=32 75%, `10` 81% / 88%) stop on the CPU:
+  no valid placement exists for a pinned cuboid, so the loop ends with the rest unplaced and `satisfied=False`
+  (`ca_projection.py`, "line 18"). They never reach the GPU, the CPU-only path behaves the same, and their time is in the totals.
 - Feasibility: `->free` of 100% for the other programs confirms the rules are satisfiable for this instance (an earlier
   draft of `11`, stacking blue on red, was 0% at N=16 under the 60% support rule and was replaced by a feasible variant).
 - Output equality: for all 12 programs at N = 16 and 32, `ca_project` with the GPU free phase (`BPP_CA_CUDA=1`) and
