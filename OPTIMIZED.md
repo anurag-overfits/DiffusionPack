@@ -72,6 +72,13 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   command). Run: `python scripts/profile_llm_rules.py --codes-dir scripts/claude_rules`. Results:
   `docs/metrics/ca_claude_rules_t4.md`. They are a realistic proxy, not a measurement of GPT-4o's output.
 
+## Step 6 (done): batch the rule calls across candidates, skip the second application for idempotent rules
+- `ca_projection.ca_project_many`: the constrained phase of each candidate is a generator (`_ca_steps`) that yields its
+  rule requests; the driver evaluates all pending requests of all candidates with ONE call of `f`. Guarded by
+  `analyze_rule` probes (`batchable`, `idempotent`); `BPP_CA_BATCH=0` / `BPP_CA_IDEMPOTENT=0` restore the old behaviour.
+- Equal to the old path exactly: `tests/test_ca_batching.py`. Timings and what is left:
+  `docs/metrics/ca_batched_rules_t4.md` (batching gain 1.0-3.8x; CA-P_C 3.0-83.9x vs CPU-only).
+
 ## TODO
 - [x] **`ProjectionsThroughEMSVectorized` vs reference divergence: fixed.** Cause: its EMS dedup (`torch.unique`),
       two ways. (1) The dedup key was rounded to 1e-6, so it merged free spaces that are close but not equal
@@ -82,8 +89,9 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
       (B=16: 59 vs 65 ms at N=16, 136 vs 142 ms at N=32). Regression tests: `tests/test_projection.py`.
       Impact: any number produced with the vectorized op before this fix (`max_ems=None`, i.e. the old default
       `pipeline.project` EMS path on GPU) could differ from the reference on about 0.2-0.6% of rows.
-- [ ] Hard-preference CA-P_C, remaining: the constrained phase (rule calls) is now the CPU floor. Re-profile with real
-      GPT-4o programs when cached responses or an API key are available (Claude-written ones are done), then consider cutting rule calls: batch them across
-      candidates (lockstep over the pinned cuboids), skip the second application of `f` for idempotent rules.
+- [ ] Hard-preference CA-P_C, remaining: rule calls are batched now (step 6); the constrained phase's own NumPy geometry is
+      the CPU floor (k-on-floor / clearance at N=32: `best_free` via the deferral step, `_overlaps`). Options: move that
+      geometry to a kernel or batch it across candidates too. Re-profile with real GPT-4o programs when cached responses
+      or an API key are available (Claude-written ones are done).
 - [ ] Shared-source C++/OpenMP CPU path for plain P_C (fallback / parity oracle).
 - [ ] End-to-end timing with real DiT weights (none in `checkpoints/`), and rerun `experiments/run_unconstrained.py`.
