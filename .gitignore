@@ -23,3 +23,4 @@ benchmarks
 results/
 .DS_Store
 *.egg-info/
+.gstack/

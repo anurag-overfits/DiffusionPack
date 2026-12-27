@@ -24,8 +24,10 @@ import torch
 
 from BPP_experiments.inference.metrics import PackingMetrics
 from BPP_experiments.inference.projections import (
+    ProjectionsThroughEMSCuda,
     ProjectionsThroughEMSVectorized,
     ProjectionsThroughPoints,
+    stabilize_cuda,
     resolve_support_and_project_vectorized,
 )
 
@@ -206,12 +208,42 @@ def diffusion_only_cleanup(centroids, dims, overlap_eps: float = 1e-3):
     return centroids, kept
 
 
+_CUDA_EMS_OK = None  # None = not tried yet; False = unavailable (no nvcc / build failed / disabled)
+
+
+def _cuda_ems_usable(centroids, dims, env="BPP_EMS_CUDA") -> bool:
+    """Use the CUDA EMS kernel for float32 CUDA input with N <= 64. Set BPP_EMS_CUDA=0 to disable.
+    The extension is JIT-built on first use; if that fails we warn once and use the vectorized op."""
+    global _CUDA_EMS_OK
+    import os
+
+    if _CUDA_EMS_OK is False or os.environ.get(env, "1") == "0":
+        return False
+    if not (centroids.is_cuda and centroids.dtype == torch.float32 == dims.dtype and centroids.shape[1] <= 64):
+        return False
+    if _CUDA_EMS_OK is None:
+        try:
+            from BPP_experiments.inference.projections import _load_ems_cuda
+
+            _load_ems_cuda()
+            _CUDA_EMS_OK = True
+        except Exception as e:  # no nvcc / unsupported GPU / compile error
+            import warnings
+
+            warnings.warn(f"CUDA EMS kernel unavailable, using the vectorized op instead: {e}")
+            _CUDA_EMS_OK = False
+    return _CUDA_EMS_OK
+
+
 def project(centroids: torch.Tensor, dims: torch.Tensor, method: str = "EMS", chunk: int = 128):
     """
     Greedy keypoint projection P_C. Returns (projected centroids, placed mask).
     method: "EMS" | "EP" | "CP" | "None" (Diffusion-Only clean-up).
     """
     if method == "EMS":
+        if _cuda_ems_usable(centroids, dims):
+            # one kernel launch for all rows (bit-exact with the reference); no chunking needed
+            return ProjectionsThroughEMSCuda().project_cuboids_2(centroids, dims, {})
         op = ProjectionsThroughEMSVectorized(max_ems=None)
         return _chunked(lambda c, d: op.project_cuboids_2(c, d, {}), centroids, dims, chunk)
     if method in ("CP", "EP"):
@@ -248,6 +280,10 @@ def stabilize(
     returns   : centroids, placed_mask, support (B,N), discard (B,)
     """
     placed_mask = placed_mask.clone().bool()
+    if max_iters <= 5 and _cuda_ems_usable(centroids, dims, env="BPP_STAB_CUDA"):
+        return stabilize_cuda(
+            centroids, dims, placed_mask, max_iters, support_threshold, xy_overlap_tolerance, immovable=immovable
+        )
     if immovable is None:
         immovable = torch.zeros_like(placed_mask)
     immovable = immovable & placed_mask

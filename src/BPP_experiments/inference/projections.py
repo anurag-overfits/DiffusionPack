@@ -848,7 +848,8 @@ class ProjectionsThroughEMSVectorized:
            is closest to the predicted (diffusion) centroid -- one flattened
            ``argmin`` over (N*E*8), no Python ``.item()`` sync
         4. scatter the placement and split the chosen EMS into <= 6 children
-        5. dedup byte-identical EMS (``torch.unique``) and compact the buffer
+        5. drop dead EMS slots and compact the buffer (keeping creation order). Duplicate
+           EMS are kept: the reference keeps them too (see ``dedup``).
 
     The greedy order and feasibility tests are identical to
     ``ProjectionsThroughEMS``, so for continuous inputs (unique argmin) the
@@ -862,6 +863,13 @@ class ProjectionsThroughEMSVectorized:
             pruning the smallest-volume regions (lossy; only needed if the live
             count itself becomes very large).
         eps: overlap tolerance, matching ``ProjectionsThroughEMS`` (1e-3).
+        dedup: merge duplicate EMS (default ``False``). NOT exact: it was on before and made
+            ~1 in 512 rows differ from the reference (N=16: 1, N=32: 3 on the repro batch), for two reasons.
+            (1) The merge key is rounded to 1e-6, so it merged free spaces that are close but not equal; their
+            bounds differ, so candidates and splits differ. (2) The reference never dedups and splits only the
+            *chosen* EMS, so an exact twin of the chosen EMS stays whole there; dropping it up front removes
+            candidates the reference still has, from the next step on. Only enable it when approximate results
+            are acceptable and E is the bottleneck.
     """
 
     # 8 corner anchors: per axis, False -> EMS low corner, True -> EMS high
@@ -871,16 +879,19 @@ class ProjectionsThroughEMSVectorized:
         dtype=torch.bool,
     )  # (8, 3)
 
-    def __init__(self, max_ems: int = None, eps: float = 1e-3):
+    def __init__(self, max_ems: int = None, eps: float = 1e-3, dedup: bool = False):
         self.max_ems = max_ems
         self.eps = eps
+        self.dedup = dedup
 
     def satisfy_inpainting_constraints(self, constraint, centroid_candidate):
         return True
 
     def _dedup_and_compact_ems(self, ems_min, ems_max, ems_valid):
         """
-        Collapse byte-identical (duplicate) EMS regions *per batch* with
+        Compact the padded EMS buffer (dead slots dropped, creation order kept). Only when ``self.dedup`` is set:
+        also collapse (near-)identical EMS regions, which is NOT exact (see the class docstring). In that mode,
+        collapse byte-identical (duplicate) EMS regions *per batch* with
         ``torch.unique``, then compact the padded ``(B, E, 3)`` buffers down to
         the tightest width that still holds every unique, live region (or
         ``max_ems`` of them when pruning is on).
@@ -918,7 +929,9 @@ class ProjectionsThroughEMSVectorized:
         BIG = B * E + 1
         keep = torch.zeros(B * E, dtype=torch.bool, device=device)
         live_pos = flat_valid.nonzero(as_tuple=True)[0]              # ascending orig indices
-        if live_pos.numel() > 0:
+        if not self.dedup:
+            keep[live_pos] = True                                    # exact: keep every live slot, merge nothing
+        elif live_pos.numel() > 0:
             # Group identical (batch, box) rows among the live slots only.
             _, inv = torch.unique(aug[live_pos], dim=0, return_inverse=True)  # (L,)
             L = live_pos.numel()
@@ -1533,6 +1546,89 @@ def main_project_downwards():
     plot_cuboids_pretty_plotly(
         new_centroids[0].cpu().numpy(), Dimensions[0].cpu().numpy()
     )
+
+
+_EMS_CUDA_EXT = None
+
+
+def _load_ems_cuda():
+    """JIT-build (once) the CUDA extension in ``inference/cuda``; --fmad=false is required for parity."""
+    global _EMS_CUDA_EXT
+    if _EMS_CUDA_EXT is None:
+        import os
+        from torch.utils.cpp_extension import load
+
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda")
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        _EMS_CUDA_EXT = load(
+            name="bpp_ems_cuda",
+            sources=[os.path.join(src, f) for f in ("ems_binding.cpp", "ems_project.cu", "ems_stabilize.cu", "ca_free.cu")],
+            extra_cuda_cflags=["-O3", "--fmad=false"],
+            extra_cflags=["-O3"],
+            verbose=False,
+        )
+    return _EMS_CUDA_EXT
+
+
+def stabilize_cuda(centroids, dims, placed_mask, max_iters=5, support_threshold=0.6, xy_overlap_tolerance=0.05,
+                   immovable=None):
+    """GPU version of ``pipeline.stabilize``: returns (centroids, placed, support, discard).
+
+    Equal to the torch implementation, including its batch-level stopping rule: the loop there ends only
+    when no row of the batch is unstable, so every row is evaluated at that same round K.  The kernel
+    records all rounds; K is picked here with tiny device ops (no host sync).
+    ``immovable`` (B, N) bool: constraint-aware variant - those cuboids are never moved or removed, and a
+    row whose immovable cuboid ends up below the support threshold is flagged in ``discard``.
+    """
+    placed_mask = placed_mask.bool().contiguous()
+    imm = torch.zeros_like(placed_mask) if immovable is None else (immovable.bool() & placed_mask).contiguous()
+    Cs, Ps, Ss, U = _load_ems_cuda().stabilize(
+        centroids.contiguous(), dims.contiguous(), placed_mask, imm,
+        int(max_iters), float(xy_overlap_tolerance), float(support_threshold)
+    )
+    any_unstable = U[:, :max_iters].any(dim=0)  # (iters,)
+    stop = torch.cat([~any_unstable, torch.ones(1, dtype=torch.bool, device=U.device)])
+    K = stop.to(torch.int8).argmax().view(1)  # first round with nothing unstable (or max_iters)
+    pick = lambda x: torch.index_select(x, 1, K).squeeze(1)
+    sup = pick(Ss)
+    discard = (imm & (sup < support_threshold)).any(dim=1)
+    return pick(Cs), pick(Ps), sup, discard
+
+
+def ca_free_cuda(cents, dims, fixed, placed, ems_min, ems_max, ems_n):
+    """Free phase of constraint-aware P_C on the GPU (float64 tensors, see cuda/ca_free.cu)."""
+    return _load_ems_cuda().ca_free(cents, dims, fixed, placed, ems_min, ems_max, ems_n)
+
+
+class ProjectionsThroughEMSCuda:
+    """GPU drop-in for ``ProjectionsThroughEMS.project_cuboids_2`` (plain P_C, bit-exact, float32).
+
+    One kernel launch handles every row (instance x candidate); rows are independent. Rows whose
+    free-space list overflows the kernel's shared-memory cap are recomputed with the vectorized
+    implementation, and non-float32 / non-CUDA input falls back to it entirely.
+    """
+
+    def project_cuboids_2(self, Centroids, Dimensions, constraints):
+        # like the reference, `constraints` is ignored here (hard rules go through ca_projection)
+        if not isinstance(Centroids, torch.Tensor):
+            Centroids = torch.as_tensor(Centroids)
+        if not isinstance(Dimensions, torch.Tensor):
+            Dimensions = torch.as_tensor(Dimensions)
+        dtype = torch.promote_types(Centroids.dtype, Dimensions.dtype)
+        if dtype != torch.float32 or not torch.cuda.is_available() or Centroids.shape[1] > 64:
+            return ProjectionsThroughEMSVectorized().project_cuboids_2(Centroids, Dimensions, constraints)
+        orig_device = Centroids.device
+        c = Centroids.to("cuda", torch.float32).contiguous()
+        d = Dimensions.to("cuda", torch.float32).contiguous()
+        out, placed, overflow = _load_ems_cuda().ems_project(c, d)
+        bad = overflow.nonzero().flatten()
+        if bad.numel():
+            fc, fm = ProjectionsThroughEMSVectorized().project_cuboids_2(c[bad], d[bad], constraints)
+            out[bad] = fc.to(out.device)
+            placed[bad] = fm.to(placed.device)
+        return out.to(orig_device), placed.to(orig_device)
 
 
 if __name__ == "__main__":
