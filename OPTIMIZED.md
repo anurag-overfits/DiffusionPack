@@ -66,6 +66,11 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
   lookups, clamps), from minimal to loop-heavy - not real model output (none is cached; the API needs a key).
   Real programs can be profiled with `--codes-dir`.
 - Results and what they mean: `docs/metrics/ca_generated_rules_t4.md`.
+- Programs written by **Claude** (not GPT-4o: no API key was available and none is cached) from the repo's
+  `PROJECT_PROMPT`, one per natural-language command, are in `scripts/claude_rules/` (12 commands covering ground, wall,
+  corner, on-top, side-by-side, half-bin, same level, k-on-floor, height cap, clearance, a stack of three, a mixed
+  command). Run: `python scripts/profile_llm_rules.py --codes-dir scripts/claude_rules`. Results:
+  `docs/metrics/ca_claude_rules_t4.md`. They are a realistic proxy, not a measurement of GPT-4o's output.
 
 ## TODO
 - [ ] **Investigate `ProjectionsThroughEMSVectorized` vs reference divergence.** On 512 candidates of one
@@ -74,8 +79,8 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
       kernel; `max_ems=None`) does not equal `ProjectionsThroughEMS`, while the CUDA kernel does.
       Not yet root-caused (suspects: per-step `torch.unique` dedup, CPU tie-break fallback at
       `projections.py` ~:1062, tolerance on near-ties). Matters for any published numbers that used it.
-- [ ] Hard-preference CA-P_C, remaining: the constrained phase (rule calls) is now the CPU floor. Profile with *real*
-      GPT-4o programs (needs cached responses or an API key), then consider cutting rule calls: batch them across
+- [ ] Hard-preference CA-P_C, remaining: the constrained phase (rule calls) is now the CPU floor. Re-profile with real
+      GPT-4o programs when cached responses or an API key are available (Claude-written ones are done), then consider cutting rule calls: batch them across
       candidates (lockstep over the pinned cuboids), skip the second application of `f` for idempotent rules.
 - [ ] Shared-source C++/OpenMP CPU path for plain P_C (fallback / parity oracle).
 - [ ] End-to-end timing with real DiT weights (none in `checkpoints/`), and rerun `experiments/run_unconstrained.py`.
