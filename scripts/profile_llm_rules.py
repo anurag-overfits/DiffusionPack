@@ -12,6 +12,7 @@ stays on the CPU) is spent inside the rule, and the end-to-end CA-P_C time befor
   python scripts/profile_llm_rules.py --n 16 32 --candidates 16
 """
 import argparse
+import dataclasses
 import glob
 import os
 import statistics
@@ -145,8 +146,9 @@ def main():
     use_cuda = torch.cuda.is_available()
     print(("(programs from %s" % a.codes_dir if a.codes_dir else "(hand-written stand-ins") + "; times in ms; 1 CPU worker)")
     print(f"{'program':32s} {'N':>3} {'cons':>4} {'->free':>6} | {'analyze':>7} {'f calls':>7} {'f ms/call':>9} | "
-          f"{'phase1/cand':>11} {'in rule':>7} | {'full CPU/cand':>13} | {'hybrid B total':>14} {'CPU-only B total':>16} {'speedup':>7}")
-    print("-" * 158)
+          f"{'phase1/cand':>11} {'in rule':>7} | {'full CPU/cand':>13} | {'hybrid B total':>14} {'CPU-only B total':>16} {'speedup':>7} | "
+          f"{'idem':>4} {'batch':>5} {'calls B':>7} {'phase1 B':>8} {'no-batch B':>10} {'batch gain':>10}")
+    print("-" * 220)
     for name, code in load_programs(a.codes_dir).items():
         for n in a.n:
             dims = random_dims(n, 0).clamp(max=0.3)
@@ -175,8 +177,9 @@ def main():
                 return o
 
             C = cents.numpy().astype(np.float64)
+            info0 = dataclasses.replace(info, idempotent=False, batchable=False)  # the original path, for the baseline columns
             t0 = time.perf_counter()
-            phase1 = [CA.ca_project_single(C[b], D, fw, info, require_support=True, stop_before_free=True)
+            phase1 = [CA.ca_project_single(C[b], D, fw, info0, require_support=True, stop_before_free=True)
                       for b in range(B)]
             reach = sum(r.pending for r in phase1) / B * 100  # candidates that get past the constrained phase
             t1 = (time.perf_counter() - t0) / B * 1e3
@@ -184,11 +187,22 @@ def main():
             per_call = tf[0] / max(calls[0], 1) * 1e3
             t0 = time.perf_counter()
             for b in range(min(B, 8)):
-                CA.ca_project_single(C[b], D, f, info, require_support=True)
+                CA.ca_project_single(C[b], D, f, info0, require_support=True)
             t_full = (time.perf_counter() - t0) / min(B, 8) * 1e3
-            if use_cuda:
-                dc, cc = d.cuda(), cents.cuda()
-                os.environ["BPP_CA_CUDA"] = "1"
+            # batched constrained phase: ONE rule call per lockstep round for all B candidates
+            bcalls = [0]
+
+            def fb(c, dd, f=f):
+                bcalls[0] += 1
+                return f(c, dd)
+
+            t0 = time.perf_counter()
+            CA.ca_project_many(C, D, fb, info, require_support=True, stop_before_free=True)
+            t_p1_batched = (time.perf_counter() - t0) * 1e3
+
+            def timed(batch):
+                os.environ["BPP_CA_BATCH"] = "1" if batch else "0"
+                os.environ["BPP_CA_IDEMPOTENT"] = "1" if batch else "0"
                 CA.ca_project(cc, dc, spec, require_support=True)
                 ts = []
                 for _ in range(3):
@@ -197,11 +211,19 @@ def main():
                     CA.ca_project(cc, dc, spec, require_support=True)
                     torch.cuda.synchronize()
                     ts.append((time.perf_counter() - t0) * 1e3)
-                t_hyb = statistics.median(ts)
+                os.environ.pop("BPP_CA_BATCH"), os.environ.pop("BPP_CA_IDEMPOTENT")
+                return statistics.median(ts)
+
+            if use_cuda:
+                dc, cc = d.cuda(), cents.cuda()
+                os.environ["BPP_CA_CUDA"] = "1"
+                t_hyb = timed(True)  # batched rule calls + idempotent skip (the default)
+                t_nob = timed(False)  # the previous behaviour: one candidate at a time, f applied twice
             else:
-                t_hyb = float("nan")
+                t_hyb = t_nob = float("nan")
             print(f"{name:32s} {n:>3} {int(info.constrained.sum()):>4} {reach:>5.0f}% | {t_an:>7.1f} {calls[0] / B:>7.1f} {per_call:>9.3f} | "
-                  f"{t1:>11.2f} {share:>6.0f}% | {t_full:>13.2f} | {t_hyb:>14.1f} {t_full * B:>16.1f} {t_full * B / t_hyb:>6.1f}x")
+                  f"{t1:>11.2f} {share:>6.0f}% | {t_full:>13.2f} | {t_hyb:>14.1f} {t_full * B:>16.1f} {t_full * B / t_hyb:>6.1f}x | "
+                  f"{str(info.idempotent)[0]:>4} {str(info.batchable)[0]:>5} {bcalls[0]:>7} {t_p1_batched:>8.1f} {t_nob:>10.1f} {t_nob / t_hyb:>9.1f}x")
 
 
 if __name__ == "__main__":
