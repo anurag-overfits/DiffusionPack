@@ -1535,5 +1535,58 @@ def main_project_downwards():
     )
 
 
+_EMS_CUDA_EXT = None
+
+
+def _load_ems_cuda():
+    """JIT-build (once) the CUDA extension in ``inference/cuda``; --fmad=false is required for parity."""
+    global _EMS_CUDA_EXT
+    if _EMS_CUDA_EXT is None:
+        import os
+        from torch.utils.cpp_extension import load
+
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda")
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        _EMS_CUDA_EXT = load(
+            name="bpp_ems_cuda",
+            sources=[os.path.join(src, "ems_binding.cpp"), os.path.join(src, "ems_project.cu")],
+            extra_cuda_cflags=["-O3", "--fmad=false"],
+            extra_cflags=["-O3"],
+            verbose=False,
+        )
+    return _EMS_CUDA_EXT
+
+
+class ProjectionsThroughEMSCuda:
+    """GPU drop-in for ``ProjectionsThroughEMS.project_cuboids_2`` (plain P_C, bit-exact, float32).
+
+    One kernel launch handles every row (instance x candidate); rows are independent. Rows whose
+    free-space list overflows the kernel's shared-memory cap are recomputed with the vectorized
+    implementation, and non-float32 / non-CUDA input falls back to it entirely.
+    """
+
+    def project_cuboids_2(self, Centroids, Dimensions, constraints):
+        # like the reference, `constraints` is ignored here (hard rules go through ca_projection)
+        if not isinstance(Centroids, torch.Tensor):
+            Centroids = torch.as_tensor(Centroids)
+        if not isinstance(Dimensions, torch.Tensor):
+            Dimensions = torch.as_tensor(Dimensions)
+        dtype = torch.promote_types(Centroids.dtype, Dimensions.dtype)
+        if dtype != torch.float32 or not torch.cuda.is_available() or Centroids.shape[1] > 64:
+            return ProjectionsThroughEMSVectorized().project_cuboids_2(Centroids, Dimensions, constraints)
+        orig_device = Centroids.device
+        c = Centroids.to("cuda", torch.float32).contiguous()
+        d = Dimensions.to("cuda", torch.float32).contiguous()
+        out, placed, overflow = _load_ems_cuda().ems_project(c, d)
+        bad = overflow.nonzero().flatten()
+        if bad.numel():
+            fc, fm = ProjectionsThroughEMSVectorized().project_cuboids_2(c[bad], d[bad], constraints)
+            out[bad] = fc.to(out.device)
+            placed[bad] = fm.to(placed.device)
+        return out.to(orig_device), placed.to(orig_device)
+
+
 if __name__ == "__main__":
     main_EMS()

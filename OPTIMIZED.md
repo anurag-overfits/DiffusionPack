@@ -17,3 +17,11 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
     python scripts/bench_projection.py
     python scripts/visualize_projection.py --source rsd --n 16 --seed 3 [--theme dark] [--offline]
     python scripts/visualize_projection.py --npz real_output.npz      # real model output
+
+## Step 2 (done): CUDA kernel for plain P_C
+- `src/BPP_experiments/inference/cuda/ems_project.cu` (+ `ems_binding.cpp`), class
+  `ProjectionsThroughEMSCuda` in `projections.py`, dispatched from `pipeline.project()` for float32 CUDA
+  input (disable with `BPP_EMS_CUDA=0`). One block per row; whole placement loop on device.
+- Bit-exact vs `ProjectionsThroughEMS`: 0 mismatches in 30k random rows (grid/rsd/continuous/overfull).
+  Distance uses explicit `fmaf` in torch's accumulation order (verified on x86); everything else
+  `--fmad=false`.
