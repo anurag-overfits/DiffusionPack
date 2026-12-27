@@ -42,6 +42,7 @@ the untouched baseline. Plan: `~/.claude/plans/ok-this-has-to-toasty-mango.md`.
 - Constraint-aware variant (`immovable` mask + `discard` flag) is handled by the same kernel: immovable cuboids are
   never dropped or removed and are excluded from the "unstable" set; `discard` is derived from the support of the
   chosen round. Used by `finalize(..., immovable=...)` on the CA-P_C path (`ca_project` output).
+  Timings / parity: `docs/metrics/stabilization_immovable_t4.md`.
 - T4: `finalize` 36 ms -> 1.2 ms (N=16), 90 ms -> 1.2 ms (N=32). Post-diffusion total (projection + stabilization +
   metrics + selection), B=16, N=32: ~229 ms -> 3.3 ms.
 
