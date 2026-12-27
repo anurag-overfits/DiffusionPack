@@ -30,6 +30,10 @@ Python 3.9. The CPU reference runs on that instance's 4 vCPUs, so CPU ratios wou
   continuous / overfull x N in 5, 16, 32, plus independent-row and row-permutation checks).
 - 30,000 random rows (4 kinds x N in 8, 16, 32): **0 mismatching rows**.
 
-## Observed divergence of the existing vectorized op (not investigated; see TODO in `OPTIMIZED.md`)
+## Divergence of the existing vectorized op: found and fixed
 On 512 candidates of one RSD instance, `ProjectionsThroughEMSVectorized(max_ems=None)` differed from the reference
-in 1/512 rows (N=16) and 3/512 rows (N=32); the kernel matched the reference in all of them.
+in 1/512 rows (N=16) and 3/512 rows (N=32); the kernel matched the reference in all of them. Cause: its EMS dedup
+(merged free spaces equal only after 1e-6 rounding; dropped exact twins of the chosen EMS that the reference keeps
+whole). Dedup is now opt-in (`dedup=False`), after which the op matches the reference on all 512 rows at both sizes.
+The "vectorized (GPU, existing)" column above was measured *before* the fix (dedup on); with it off the op is
+slightly faster (B=16: 59 vs 65 ms at N=16, 136 vs 142 ms at N=32). See `OPTIMIZED.md`.
